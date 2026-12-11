@@ -3,6 +3,8 @@
 // ramps and leaves the HUD and menus alone.
 
 #include "OpenGLDrv.h"
+#include <SDL3/SDL_loadso.h>
+#include <stdlib.h>
 
 IMPLEMENT_CLASS(UOpenGLRenderDevice);
 
@@ -132,25 +134,58 @@ UBOOL UOpenGLRenderDevice::Init()
 	unguard;
 }
 
-static void LogShaderError(GLuint Shader)
+// R36H: ask EGL itself whether a context is current on this thread. SDL's
+// cached current-context getters can lie after an EGL unbind (v7 black
+// screen), and SDL_GL_MakeCurrent() early-returns on its cache, so the stale
+// state must be detected here. Fails open (returns true) if libEGL or the
+// entry point cannot be resolved, i.e. behaves exactly like upstream.
+static UBOOL R36HEGLHasCurrentContext()
 {
-	ANSICHAR Log[4096] = "";
-	glGetShaderInfoLog(Shader,sizeof(Log),NULL,Log);
-	debugf(NAME_Warning,TEXT("OpenGLDrv: Shader compile failed: %s"),appFromAnsi(Log));
-	GLint Length = 0;
-	glGetShaderiv(Shader,GL_SHADER_SOURCE_LENGTH,&Length);
-	TArray<ANSICHAR> Source;
-	Source.AddZeroed(Length + 1);
-	glGetShaderSource(Shader,Length + 1,NULL,Source.GetTypedData());
-	// Logged line by line, the log truncates long lines.
-	FString Text(Source.GetTypedData());
-	for( INT Pos = Text.InStr(TEXT("\n")); Pos >= 0; Pos = Text.InStr(TEXT("\n")) )
+	typedef void* (*R36HEGLGetCurrentContextProc)(void);
+	static R36HEGLGetCurrentContextProc GetCurrentContext = NULL;
+	static UBOOL AttemptedLoad = 0;
+	if( !AttemptedLoad )
 	{
-		debugf(NAME_Warning,TEXT("    %s"),*Text.Left(Pos));
-		Text = Text.Mid(Pos + 1);
+		AttemptedLoad = 1;
+		void* EGLObject = SDL_LoadObject("libEGL.so");
+		if( EGLObject )
+			GetCurrentContext = (R36HEGLGetCurrentContextProc)SDL_LoadFunction(EGLObject, "eglGetCurrentContext");
 	}
+	return !GetCurrentContext || GetCurrentContext() != NULL;
 }
 
+static void LogShaderError(GLuint Shader)
+{
+	static INT FailureCount = 0;
+	FailureCount++;
+	if( !Shader )
+	{
+		debugf(NAME_Warning,TEXT("OpenGLDrv: shader object is ZERO; no shader info log is available (failure #%i)"),FailureCount);
+		return;
+	}
+
+	ANSICHAR Log[4096] = "";
+	GLint Length = 0, Type = 0, InfoLength = 0;
+	glGetShaderInfoLog(Shader,sizeof(Log),NULL,Log);
+	glGetShaderiv(Shader,GL_SHADER_SOURCE_LENGTH,&Length);
+	glGetShaderiv(Shader,GL_SHADER_TYPE,&Type);
+	glGetShaderiv(Shader,GL_INFO_LOG_LENGTH,&InfoLength);
+	debugf(NAME_Warning,TEXT("OpenGLDrv: shader compile failed #%i (id %u, type 0x%X, source %i bytes, info log %i bytes): %s"),
+		FailureCount,Shader,(DWORD)Type,Length,InfoLength,appFromAnsi(Log));
+
+	if( FailureCount <= 2 && Length > 0 && Length < 65536 )
+	{
+		TArray<ANSICHAR> Source;
+		Source.AddZeroed(Length + 1);
+		glGetShaderSource(Shader,Length + 1,NULL,Source.GetTypedData());
+		FString Text(Source.GetTypedData());
+		for( INT Pos = Text.InStr(TEXT("\n")); Pos >= 0; Pos = Text.InStr(TEXT("\n")) )
+		{
+			debugf(NAME_Warning,TEXT("    %s"),*Text.Left(Pos));
+			Text = Text.Mid(Pos + 1);
+		}
+	}
+}
 static GLuint CompileShader(GLenum Type,const ANSICHAR* Source,const ANSICHAR* Header="")
 {
 	GLuint Shader = glCreateShader(Type);
@@ -353,6 +388,15 @@ UBOOL UOpenGLRenderDevice::InitContext()
 	SupportsFloatTargets = SDL_GL_ExtensionSupported("GL_EXT_color_buffer_float");
 	DynamicVertexBuffer.MapRanges = DynamicIndexBuffer.MapRanges = !strstr((const ANSICHAR*)glGetString(GL_RENDERER),"ANGLE");
 	glGetIntegerv(GL_MAX_TEXTURE_SIZE,&MaxTextureSize);
+	{
+		// R36H: the panel is 640x480 and RAM is ~900 MB; reporting the Mali
+		// limit (8192) uploads every texture at full size. Cap the mip-skip
+		// threshold; override with R36H_MAX_TEXTURE_SIZE (0 = no cap).
+		const char* EnvSize = getenv("R36H_MAX_TEXTURE_SIZE");
+		INT Cap = EnvSize ? atoi(EnvSize) : 512;
+		if( Cap > 0 )
+			MaxTextureSize = Min<INT>(MaxTextureSize,Cap);
+	}
 	MaxAnisotropy = 1;
 	if( SDL_GL_ExtensionSupported("GL_EXT_texture_filter_anisotropic") )
 	{
@@ -426,6 +470,8 @@ UBOOL UOpenGLRenderDevice::InitContext()
 
 void UOpenGLRenderDevice::CreateFramebuffer(FOpenGLFramebuffer& F,INT Width,INT Height,INT Samples,GLenum Format,UBOOL HasDepth,INT Extra)
 {
+	static UBOOL DisableMSAA = 0;
+	if( DisableMSAA ) Samples = 0;
 	if( F.Framebuffer && Width == F.Width && Height == F.Height && Samples == F.Samples )
 		return;
 
@@ -481,6 +527,19 @@ void UOpenGLRenderDevice::CreateFramebuffer(FOpenGLFramebuffer& F,INT Width,INT 
 		}
 	}
 
+	if( Samples && glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE )
+	{
+		// Multisample FBO unusable on this driver: drop it and keep using
+		// the plain texture FBO instead of rendering into a dead FBO.
+		debugf(NAME_Warning,TEXT("OpenGLDrv: MSAA framebuffer incomplete %ix%i, disabling MSAA for this run"),Width,Height);
+		if( F.MultisampleFramebuffer ) glDeleteFramebuffers(1,&F.MultisampleFramebuffer);
+		{ GLuint RB[] = { F.MultisampleColor, F.MultisampleDepth, F.MultisampleExtra[0], F.MultisampleExtra[1], F.MultisampleExtra[2] }; glDeleteRenderbuffers(ARRAY_COUNT(RB),RB); }
+		F.MultisampleFramebuffer = F.MultisampleColor = F.MultisampleDepth = 0;
+		appMemzero(F.MultisampleExtra,sizeof(F.MultisampleExtra));
+		F.Samples = 0;
+		DisableMSAA = 1;
+		glBindFramebuffer(GL_FRAMEBUFFER,F.Framebuffer);
+	}
 	if( glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE )
 		debugf(NAME_Warning,TEXT("OpenGLDrv: Incomplete framebuffer %ix%i, %i samples"),Width,Height,Samples);
 	GL.Framebuffer = F.DrawFramebuffer();
@@ -677,6 +736,21 @@ UBOOL UOpenGLRenderDevice::ResourceCached(QWORD CacheId)
 FRenderInterface* UOpenGLRenderDevice::Lock(UViewport* Viewport,BYTE* HitData,INT* HitSize)
 {
 	guard(UOpenGLRenderDevice::Lock);
+	if( ContextReady && !R36HEGLHasCurrentContext() )
+	{
+		static INT RecoveryCount = 0;
+		SDL_Window* RecoveryWindow = SDL_GL_GetCurrentWindow();
+		SDL_GLContext RecoveryContext = SDL_GL_GetCurrentContext();
+		if( !RecoveryWindow || !RecoveryContext )
+			appErrorf(TEXT("OpenGLDrv: SDL has no window/context to recover the EGL binding"));
+		// Clear SDL TLS via a real unbind, then bind again; otherwise
+		// SDL_GL_MakeCurrent early-returns on its stale cache.
+		UBOOL Rebound = SDL_GL_MakeCurrent(NULL,NULL) && SDL_GL_MakeCurrent(RecoveryWindow,RecoveryContext);
+		if( ++RecoveryCount <= 4 )
+			debugf(NAME_Warning,TEXT("OpenGLDrv: stale EGL context recovery #%i rebound=%i error=%s"),RecoveryCount,Rebound,appFromAnsi(SDL_GetError()));
+		if( !Rebound )
+			appErrorf(TEXT("OpenGLDrv: EGL context could not be restored before framebuffer creation"));
+	}
 
 	// A frame that draws no world, like a loading screen, leaves the previous view outdated.
 	PrevViewValid	= FrameViewValid;

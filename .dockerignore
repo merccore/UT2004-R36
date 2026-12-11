@@ -1,0 +1,9 @@
+# Contexto do build R36H = raiz deste fork. Nada disso entra no container:
+.git
+**/.git
+.github
+.vscode
+/dist
+build
+Logs
+*.log

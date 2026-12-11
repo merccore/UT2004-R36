@@ -1,124 +1,232 @@
-# Unreal Tournament 2004 Modernized
+# UT2004-R36 — Unreal Tournament 2004 for RK3326 handheld consoles
 
-An unofficial, non-commercial port of Unreal Tournament 2004 (build 3369) to modern hardware and operating systems. It is a fan project, made out of appreciation for a game that is now more than twenty years old.
+**English** | [Português (Brasil)](README.pt-BR.md)
 
-## What it is
+A port of **Unreal Tournament 2004** (build 3369, the *Modernized* project
+by [K-Adam](https://github.com/K-Adam/UT2004)) for Linux ARM64 handheld
+consoles with an **RK3326 + Mali-G31 GPU**, such as the **R36H** and
+**R36S**, running **SDL3/KMSDRM + OpenGL ES** directly on the firmware's
+Mali driver (dArkOSen and derivatives) — no X11, Wayland or Vulkan.
 
-- Windows (x86, x64), Linux (x86, x64, arm64), macOS (Apple Silicon), Android (arm64) and the web (WebAssembly).
-- SDL3 for windows and input, OpenGL ES 3 for rendering (ANGLE on Windows and macOS, WebGL 2 on the web), OpenAL for sound, Bullet behind the Karma physics API.
-- Network compatible with retail build 3369. WebRTC transport next to UDP, so browsers can join and host.
-- No editor. The command line tools of `ucc` are kept.
+> This repository is a fork focused on those consoles. For the original
+> platforms (Windows, desktop Linux, macOS, Android, web), use the
+> [upstream](https://github.com/K-Adam/UT2004) project.
 
-The game content is not part of this repository or its releases. The first start downloads it or takes it from a UT2004 install.
+## Target hardware
 
-## Download
-
-The [releases](https://github.com/K-Adam/UT2004/releases) carry a build for each platform, and the web version runs at <https://ut2004.dev>.
-
-| File | Platform |
+| Item | Specification |
 |---|---|
-| `UT2004-<version>-win64.msi` | Windows x64 installer, for everyone on the PC or only for you. Remove it under Installed apps. |
-| `UT2004-<version>-win64.zip` | The same without an installer. Unpack it and start `System/UT2004.exe`. |
-| `UT2004-<version>-linux64.tar.gz`, `-linux-arm64.tar.gz` | Linux x64 and arm64, built on Ubuntu 22.04. Unpack it and run `./install.sh` (or `sudo ./install.sh --system` for everyone), then start `ut2004`. The installed folder has an `uninstall.sh`. SDL 3 and Bullet are included, the other libraries come from your distribution: OpenAL, Vorbis, OpenGL ES, speexdsp, libgomp, OpenSSL 3 (`openssl3-libs` on Fedora 45 and newer) and curl. |
-| `UT2004-<version>-mac-arm64.dmg` | macOS 11 or newer on Apple Silicon. Open it and drag `UT2004.app` to Applications. The app is not notarized, so on the first start macOS refuses it: open System Settings, Privacy & Security, and choose Open Anyway. Or run `xattr -dr com.apple.quarantine /Applications/UT2004.app` in Terminal. |
-| `UT2004-<version>-android.apk` | Android 9 or newer on arm64. |
-| `UT2004-<version>-web.zip` | The files of the web page. Only the page at `ut2004.dev` gets the hosted content: on another domain the browser blocks the downloads from `assets.ut2004.dev`, and on localhost the page looks for a local content link instead. In both cases it offers to import a zip of a retail install. Only pages on the origins the web master allows get the server list and can host or join games through it. |
+| SoC | Rockchip RK3326 (4× Cortex-A35) |
+| GPU | Mali-G31, OpenGL ES 3.2 |
+| RAM | ~1 GB shared (≈895 MB usable by the system) |
+| Screen | 640×480 |
+| Video/sound | KMS/DRM + OpenAL (firmware driver) |
 
-On the first start the game asks for its content. It can download the full game from the [Internet Archive](https://archive.org/details/ut2004-3369) (3.8 GB, about 13 GB of free space while it unpacks), or use the folder of a UT2004 install in place. The Android app also offers a set of ten maps (1 GB) and takes an archive or folder on the device.
+**The game content is not in this repository or in the build.** You need a
+retail UT2004 **build 3369** installation (the latest official version,
+patch 3369) already present on the console (maps, textures, sounds,
+music, etc.) — the build only produces the binaries and scripts, and was
+made for the original files of that version. See "Installing on the
+console" below before copying anything.
 
-## Build
+## What works
 
-Third party libraries come from [vcpkg](https://github.com/microsoft/vcpkg) on Windows, macOS, Android and the web (`VCPKG_ROOT` must point to it), and from the system packages on Linux. Clone with `git submodule update --init`.
+- Menu, classic game modes and **Onslaught** (the mode that used to die
+  out of memory when loading maps like ONS-Torlan).
+- AMD64 → ARM64 cross-compilation via Docker, with no ARM emulation needed
+  on the PC.
 
-| Target | Needs | Configure | Build |
-|---|---|---|---|
-| Windows x64 | Visual Studio 2022 | `cmake --preset win64` | `cmake --build --preset win64-release` |
-| Windows x86 | Visual Studio 2022 | `cmake --preset win32` | `cmake --build --preset win32-release` |
-| Linux | GCC, Ninja, CMake 3.26, SDL 3.4 | `cmake --preset linux64` | `cmake --build --preset linux64-release` |
-| macOS arm64 | Xcode, Ninja, CMake 3.26 | `cmake --preset mac-arm64` | `cmake --build --preset mac-arm64-release` |
-| Android arm64 | JDK 17, SDK platform 36, NDK r28c | `cmake --preset android-arm64` | `cmake --build --preset android-arm64-release` |
-| Web | emsdk 7.0.0 | `cmake --preset web` | `cmake --build --preset web-release` |
+## Why this fork exists (changes relative to upstream)
 
-Linux packages on Debian and Ubuntu: `build-essential ninja-build pkg-config zlib1g-dev libvorbis-dev libopenal-dev libgles-dev libsquish-dev libssl-dev libcurl4-openssl-dev nlohmann-json3-dev libspeexdsp-dev`, plus SDL 3.4 or newer.
+The central problem was **memory**: the Mali-G31 does not expose DXT
+compression, so the renderer decompressed every DXT texture and stored it
+as permanent RGBA8 (**4 bytes/pixel** on the GPU — memory the kernel
+cannot reclaim). On Onslaught maps this exhausted the ~900 MB and the
+OOM killer closed the game (exit 137) during texture precaching. On top
+of that, the GPU-reported texture size limit (8192) made the engine
+upload textures at their largest mip even on a 640×480 screen.
 
-The x86 presets are not built in CI.
+Fixes applied in the sources (not as build-time patches, except SDL):
 
-The output lands in `build/<preset>/System/`. `cpack --preset mac-arm64` makes the macOS disk image. The Android build writes `build/android-arm64/UT2004.apk` and the web build writes `build/web/`.
+1. **Texture transcoding without DXT** (`OpenGLDrv/Src/OpenGLResource.cpp`):
+   - Opaque DXT1 → **ETC2 RGB** (`GL_COMPRESSED_RGB8_ETC2`, native to the
+     Mali-G31 in GLES3): 0.5 bytes/pixel — 8× less than RGBA8.
+   - 1-bit-alpha DXT1, DXT3 and DXT5 → **RGBA4** (2 bytes/pixel).
+   - Everything else keeps the upstream path.
+2. **Texture size cap** (`OpenGLRenderDevice.cpp`): `MaxTextureSize`
+   limited to 512 by default (larger mips are dropped at upload). On a
+   1024×1024 texture the combined saving reaches ~32×.
+3. **Stale EGL context recovery** (`OpenGLRenderDevice.cpp`): if SDL's
+   internal cache says the context is current but
+   `eglGetCurrentContext()` returns NULL (the cause of an old black
+   screen), `Lock()` performs a real unbind/rebind. Silent, no per-frame
+   logging.
+4. **MSAA fallback**: if the multisample framebuffer is incomplete on the
+   driver, it is discarded and the game renders into the plain
+   framebuffer (no black screen).
+5. **SDL3**: in the KMSDRM ES3→ES2 EGL initialization fallback, unload the
+   half-initialized EGL library before retrying (`patch_sdl.py`, applied
+   by the `Dockerfile` to the local SDL copy).
+6. **Package layout**: `System/Default.ini` uses `Paths=../Scripts/*.u`
+   (the scripts live in `UT2004/Scripts`, next to `System/`), and the
+   CMake `ucc_make` target is only defined when the `UCC` target exists
+   (the cross-compiled binary cannot run on the build host).
 
-### Checks and releases
+License: same as upstream, **MPL-2.0** (see `LICENSE`).
 
-`python3 Tools/tidy.py` runs clang-tidy with the checks in `.clang-tidy` (Linux, needs Clang). GitHub Actions runs it on every push to `main` and every pull request and then builds and packages every platform. A tag like `v1.0.0` or `v1.0.0-rc.1` also publishes the files as a release and the web build to GitHub Pages.
+## Building
 
-The Windows installer is the `msi` target (`cmake --build --preset win64-release --target msi`). It needs the [WiX](https://wixtoolset.org) .NET tool with its UI and Util extensions on the path.
+Prerequisites on the build PC:
 
-### Script packages
+- **Docker** (Docker Desktop on Windows, always with Linux containers;
+  no ARM64 emulation needed) or Docker Engine on Linux.
+- Git (and, on Windows, PowerShell; on Linux/macOS/WSL/Git Bash, bash).
 
-Online play needs UnrealScript packages identical to retail, so `Scripts/` holds the retail packages plus this port's two fix packages, and every build copies them to `build/Scripts/`. After changing `GUI2K4Fix` or `XAdminFix`, set `UT_RETAIL_DIR` to your UT2004 install (the compiler loads its content) and run `cmake --build --preset <build preset> --target ucc_make`. It compiles those two and puts them back into `Scripts/`.
+First time only, initialize the submodule (the rest of the tree comes
+along with the clone):
 
-A NaN or out-of-range float converted to `int` or `byte`, or passed to `Ceil` or `Round`, gives a platform-dependent result. x86 and x64 give -2147483648 (0 as a byte), while arm64 and the web saturate and give 0 for NaN. Scripts should not rely on it.
+```sh
+git submodule update --init
+```
 
-## Run
+(If you forget, the `Dockerfile` clones `metoolkit-karma` at the
+superproject's pinned revision automatically.)
 
-Without an installer, start `UT2004.exe` (`ut2004-bin` on Linux and macOS) in the `System` folder of a release, or in `build/<preset>/System/` of your own build. On macOS a release is `UT2004.app`.
+### Windows (PowerShell)
 
-A dedicated server is `UCC server DM-Rankin` (`ucc-bin` on Linux, and `UT2004.app/Contents/MacOS/ucc-bin` on macOS). It does not ask for content, so start the game once on that machine or add the `Paths=` lines of your content to its `UT2004.ini`.
+```powershell
+.\build.ps1
+# useful parameters:
+.\build.ps1 -BuildJobs 8
+.\build.ps1 -OutputDirectory C:\temp\ut2004-build
+```
 
-The web page is served from any static host, for example `python -m http.server 8000 -d build/web`.
+### Linux / macOS / WSL / Git Bash
 
-The web page starts what its address names after the `#`:
+```sh
+./build.sh
+# useful parameters:
+./build.sh /path/to/the/output
+BUILD_JOBS=8 ./build.sh
+```
 
-| Link | Starts |
+What happens: an AMD64 container assembles an ARM64 sysroot, builds SDL3
+(KMSDRM + OpenGL ES, no X11/Wayland/Vulkan) and then this fork with the
+fixes above, through the cross toolchain
+(`linux-arm64-toolchain.cmake`). The result lands in **`./dist/UT2004/`**:
+
+| Folder/file in `dist/UT2004/` | Contents |
 |---|---|
-| `https://ut2004.dev/#join=<id>` | The server with that link id |
-| `https://ut2004.dev/#join=<ip>:<port>` | The server the web master lists at that address |
-| `https://ut2004.dev/#map=DM-Rankin` | A map of the content the page has |
+| `System/` | AArch64 binaries (`ut2004-bin`, `.so` modules), `libSDL3` in `System/lib/`, and the `.ini` files |
+| `Scripts/` | Compiled script packages (`.u`) |
+| `Help/`, `Web/`, `KarmaData/`, `Foliage/`, `HDTextures/` | Auxiliary game data |
+| `UT2004-R36H.sh` | Launcher (sets `LD_LIBRARY_PATH`, the KMSDRM driver and the R36H variables) |
+| `BUILD-R36H-GL-DIAG.txt` | Build version and summary |
 
-While playing, the address becomes the link to the current map or listed server. In the menu, on an unlisted server and while hosting it has no `#` part.
+The first build takes ~10–20 minutes; later ones reuse the Docker cache.
+The output folder must be empty (delete `dist/` or pass another folder
+as an argument).
 
-A server listed on the web master logs its link as `Join link:` and keeps it across restarts and address changes through `LinkToken` in `[IpDrv.MasterServerLink]` of `UT2004.ini`, as long as its port stays the same. Servers with a copied ini and the same port share a link until one deletes its `LinkToken`.
+## Installing on the console (copy it right)
 
-## Files and logs
+> ⚠️ **Do not replace the whole game folder.** The build does **not**
+> contain the game data (maps, textures, sounds, music, meshes…). The
+> right way is to **overlay** (`dist/UT2004/` → `/roms2/ports/UT2004/`),
+> preserving what is already there. The original game files must be from
+> **build 3369** (other languages layered on top are fine as long as the
+> base is 3369); mixing files from other builds can break script
+> packages and GUID/version references.
 
-| Platform | Settings, saves and `UT2004.log` |
-|---|---|
-| Windows | the `System` folder the game runs from, or `%LocalAppData%\UT2004\System` when that folder is read-only, as in an install for everyone |
-| Linux | `~/.ut2004/System/` (next to the binary with `-nohomedir`) |
-| macOS | `~/Library/Application Support/UT2004/System/` (next to the binary with `-nohomedir`) |
-| Android | `Android/data/org.ut2004.game/files/UT2004/System/` |
-| Web | the browser's IndexedDB for the page |
+1. **Back up** the current game folder on the console
+   (`/roms2/ports/UT2004`), especially `System/UT2004.ini` and
+   `System/User.ini` (your settings and control configs live there).
+2. Copy the **contents** of `dist/UT2004/` **over**
+   `/roms2/ports/UT2004/`. If the file manager asks, choose
+   merge/overwrite — never "replace the folder".
+   Folders that do **not** come from the build and must stay intact:
+   `Maps`, `Textures`, `Sounds`, `Music`, `Animations`,
+   `StaticMeshes`, `Speech`, `Save`.
+3. If the copy overwrote `System/UT2004.ini`/`User.ini`, restore them
+   from the backup. **`System/Default.ini` must stay the build's**
+   (it is the one pointing at `../Scripts`).
+4. If your port uses its own launcher (e.g. PortMaster), you can keep
+   it: just add the two environment lines from the package's
+   `UT2004-R36H.sh` to it (or simply use the package's launcher).
+5. Copies made from Windows (SMB/card) lose the execute bit. On the
+   console, once (SSH or terminal):
 
-When an online game freezes or drops, send `UT2004.log` from the host and from the player who saw it. `Long frame` there means the game stalled on that device, `Connection silent` how long nothing arrived from the other side. On the web the browser console shows the same log.
+   ```sh
+   cd /roms2/ports/UT2004
+   chmod +x UT2004-R36H.sh System/ut2004-bin System/ucc-bin 2>/dev/null
+   find System -maxdepth 2 -name '*.so*' -exec chmod +x {} +
+   ```
 
-Downloaded game content goes next to that `System` folder. Uninstalling keeps your settings, saves and the downloaded content, delete the folder to remove them.
+6. Launch the game from the port shortcut, as before.
 
-## Network connections
+## Configuration (environment variables)
 
-The game only connects when you use an online feature. These are the defaults in `System/Default.ini`, and all of them can be changed or emptied there.
+Set with defaults in the launcher; the environment takes precedence, so
+editing `UT2004-R36H.sh` is enough to tweak them without rebuilding:
 
-| What | Where | When |
+| Variable | Default | Effect |
 |---|---|---|
-| Community master servers | `utmaster.openspy.net`, `ut2004master.333networks.com` (port 28902) | The server browser is open, or you host an advertised server |
-| Web master | `master.ut2004.dev`, and the STUN and relay servers it names. When the web master names none, the STUN server is `StunServer` in the ini | The same, for servers and clients that use WebRTC. Game data goes through the relay only when a host can't be reached directly. An advertised server tests its WebRTC port through the relay at start, and keeps a connection to the web master open for players to join through when that port is closed |
-| Content host | `assets.ut2004.dev` | First launch on Android and on the web, and joining a server that uses stock content you do not have |
-| Internet Archive | `archive.org` | First start, if you pick the download of the full game |
-| Game servers | The server you pick | Joining a game |
+| `R36H_MAX_TEXTURE_SIZE` | `512` | Largest texture mip uploaded to the GPU. `1024` = sharper but more RAM; `256` = more headroom on huge maps; `0` = no cap (Mali limit). |
+| `R36H_TEXTURE_MODE` | `etc2` | `etc2` = ETC2 for opaque DXT1 + RGBA4 for alpha; `lowbpp` = RGB565/RGBA4 for everything; `rgba8` = legacy (uses ~8× more RAM, comparison/debug only). |
 
-The first start makes up a player name and a random stats password, so servers that track stats can list you without a prompt. Turn it off under Settings, Game, if you do not want that. There is no telemetry.
+The in-game graphics options (resolution scale, effects) detect the
+Mali-G31 as a weak GPU on first run and start reduced — no need to touch
+the options before the first test.
 
-## Licensing
+## Testing and follow-up
 
-See `NOTICE.md`. In short: Epic's code and content stay Epic's, the files this port added are under the Mozilla Public License 2.0, and third party libraries keep their own licenses (`System/THIRD_PARTY.md`).
+- Go straight to an **Onslaught** map (e.g. ONS-Torlan). Loading is
+  **slower than on a PC** (ETC2 transcoding runs on the RK3326 CPU) —
+  that is expected; big maps can take minutes.
+- In the game log (`System/UT2004.log` / launcher log) you should see
+  `max texture 512` and `R36H texture mode 2`. If it shows `mode 0`,
+  the launcher is not exporting `R36H_TEXTURE_MODE=etc2`.
+- Compare memory use between runs via the system log / launcher
+  diagnostics: with v8 the Torlan peak stays well below the ~800 MB
+  that caused the OOM previously.
 
-Security reports: see `SECURITY.md`.
+## Common problems
 
-## Ownership
+- **Closes by itself while loading a map (exit 137/OOM):** confirm
+  `R36H_TEXTURE_MODE=etc2`, close other open apps and, if it persists on
+  a very large map, lower `R36H_MAX_TEXTURE_SIZE=256`.
+- **Black screen on start:** check that `System/OpenGLDrv.so` is the new
+  build's (the EGL recovery wired into `Lock()` logs `stale EGL context
+  recovery` at most a few times). Reinstall by overlaying the package
+  and check the permissions from step 5 above.
+- **Very blurry textures:** raise `R36H_MAX_TEXTURE_SIZE=1024`
+  (costs RAM). `lowbpp` is less sharp than `etc2` on smooth surfaces.
+- **`Output folder not empty`:** delete `dist/` or pass another folder
+  (`-OutputDirectory` / a `build.sh` argument).
+- **Docker not responding:** open Docker Desktop and wait for the engine
+  to be ready; on Windows use Linux containers (do not enable ARM64
+  emulation).
+- **`dlerror: ... alcReopenDeviceSOFT` lines in the log:** harmless
+  (newer-OpenAL symbols missing from the firmware library); audio works.
 
-Unreal, Unreal Tournament, Unreal Tournament 2004 and the Unreal Engine are trademarks or registered trademarks of Epic Games, Inc. The original source code and all game content belong to Epic Games, Inc. or their respective owners. This project is not affiliated with, endorsed by, or sponsored by Epic Games, Inc.
+## Layout (this port's files)
 
-This repository grants no license to the original code or content. Third-party components remain under their own licenses.
+In the fork root:
 
-I could not reach Epic Games about this project. If you represent Epic Games and have any request or concern about this repository, including a request to take it down, please contact me at contact@ut2004.dev. I will respond promptly and comply with any reasonable request.
+```
+Dockerfile                    full build (ARM64 sysroot + SDL3 + this fork)
+build.sh / build.ps1          build shortcuts (default output: ./dist)
+linux-arm64-toolchain.cmake   AMD64 → AArch64 cross-compile toolchain
+patch_sdl.py                  minimal SDL3 patch (EGL ES3→ES2 fallback)
+.dockerignore                 keeps .git and ./dist out of the context
+```
 
-## Free of charge
+Sources changed relative to upstream: `OpenGLDrv/Src/OpenGLResource.cpp`,
+`OpenGLDrv/Src/OpenGLRenderDevice.cpp`, `CMakeLists.txt` (`ucc_make`
+guard) and `System/Default.ini` (package paths).
 
-This project is free of charge and is not sold or monetized in any way.
+## Credits
+
+- [UT2004 Modernized](https://github.com/K-Adam/UT2004) (K-Adam and
+  contributors) — the port itself, SDL3, OpenGL ES, Bullet/Karma.
+- [SDL3](https://github.com/libsdl-org/SDL) — libsdl-org.
+- Unaffiliated with Epic Games; game content not included.

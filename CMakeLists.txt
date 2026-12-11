@@ -417,6 +417,7 @@ if(EXISTS "${UT_RETAIL_DIR}/Textures")
   set(UT_MAKE_INI -INI=Make.ini)
 endif()
 # ucc make skips packages that exist, so the own ones are removed first and the result goes back into Scripts/.
+if(TARGET UCC)
 add_custom_target(ucc_make
   COMMAND ${CMAKE_COMMAND} -E rm -f ${UT_OWN_SCRIPTS}
   COMMAND $<TARGET_FILE:UCC> make -NOH -SOURCE=${UT_SOURCE_FROM_SYSTEM} ${UT_MAKE_INI}
@@ -424,6 +425,7 @@ add_custom_target(ucc_make
   WORKING_DIRECTORY ${UT_SYSTEM_DIR}
   DEPENDS ut_stage UCC Core Engine Editor IpDrv UWeb Fire XGame XInterface Onslaught $<TARGET_NAME_IF_EXISTS:UTV2004>
   USES_TERMINAL VERBATIM)
+endif()
 
 if(TARGET UCC)
   enable_testing()

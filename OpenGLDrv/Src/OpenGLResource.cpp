@@ -1,5 +1,7 @@
 #include "OpenGLDrv.h"
 #include <squish.h>
+#include <stdlib.h>
+#include <string.h>
 
 FOpenGLResource::FOpenGLResource(UOpenGLRenderDevice* InRenDev,QWORD InCacheId)
 :	RenDev(InRenDev), CacheId(InCacheId), CachedRevision(0)
@@ -71,6 +73,214 @@ void FOpenGLTexture::Allocate(GLenum InTarget,GLenum InFormat,INT InWidth,INT In
 	glTexStorage2D(Target,NumMips,InternalFormat,Width,Height);
 }
 
+// ---------------------------------------------------------------------------
+// R36H: ETC2 transcoding for DXT textures when the GPU has no DXT (Mali-G31).
+// Emits only the ETC1 subset of ETC2: individual (444) or differential
+// (555+3-bit delta, always in range) base colors, two flip partitions and
+// the eight intensity tables. Differential overflow would be decoded as
+// T/H/planar modes by ETC2 hardware, so those candidates are rejected.
+// Scan order is the ETC vertical scan (index = x*4+y); selector bits are
+// packed exactly as in the Khronos/OpenGL ES ETC2 block layout.
+// ---------------------------------------------------------------------------
+#ifndef GL_COMPRESSED_RGB8_ETC2
+#define GL_COMPRESSED_RGB8_ETC2 0x9274
+#endif
+
+static INT R36HETC2Clamp(INT V, INT Lo, INT Hi) { return V < Lo ? Lo : (V > Hi ? Hi : V); }
+static INT R36HETC2Expand4(INT V) { return (V << 4) | V; }
+static INT R36HETC2Expand5(INT V) { return (V << 3) | (V >> 2); }
+static INT R36HETC2Quantize(INT V8, INT Bits) { INT Max = (1 << Bits) - 1; return (V8 * Max + 127) / 255; }
+
+// Encodes one 4x4 block. Src points to RGBA pixels with row stride Stride
+// bytes; Out receives the 8-byte compressed block.
+static void R36HEncodeETC2Block(const BYTE* Src, INT Stride, BYTE* Out)
+{
+	static const INT Delta[8][2] = { { 2, 8 }, { 5, 17 }, { 9, 29 }, { 13, 42 }, { 18, 60 }, { 24, 80 }, { 33, 106 }, { 47, 183 } };
+	INT Px[16][3];
+	for( INT X = 0; X < 4; X++ )
+		for( INT Y = 0; Y < 4; Y++ )
+		{
+			INT Idx = X * 4 + Y;
+			const BYTE* P = Src + Y * Stride + X * 4;
+			Px[Idx][0] = P[0]; Px[Idx][1] = P[1]; Px[Idx][2] = P[2];
+		}
+	INT BestError = 0x7fffffff, BestFlip = 0, BestDiff = 0, BestCW1 = 0, BestCW2 = 0;
+	INT BestQ1[3] = { 0, 0, 0 }, BestQ2[3] = { 0, 0, 0 };
+	INT BestSel[16] = { 0 };
+	// Fast path: try the lower-variance partition first; try the other
+	// partition only when the fit is poor (MSE per channel > 200). This keeps
+	// quality on edge blocks while roughly halving encode time on smooth ones
+	// (matters on the in-order Cortex-A35 of the RK3326).
+	INT FlipOrder[2] = { 0, 1 };
+	{
+		INT SS[2] = { 0, 0 };
+		for( INT F = 0; F < 2; F++ )
+		{
+			INT GA[2][3] = { { 0, 0, 0 }, { 0, 0, 0 } };
+			for( INT Idx = 0; Idx < 16; Idx++ )
+			{
+				INT X = Idx / 4, Y = Idx % 4;
+				INT Second = F == 0 ? (X >= 2) : (Y >= 2);
+				for( INT C = 0; C < 3; C++ ) GA[Second][C] += Px[Idx][C];
+			}
+			for( INT Idx = 0; Idx < 16; Idx++ )
+			{
+				INT X = Idx / 4, Y = Idx % 4;
+				INT Second = F == 0 ? (X >= 2) : (Y >= 2);
+				for( INT C = 0; C < 3; C++ ) { INT D = Px[Idx][C] - GA[Second][C] / 8; SS[F] += D * D; }
+			}
+		}
+		if( SS[1] < SS[0] ) { FlipOrder[0] = 1; FlipOrder[1] = 0; }
+	}
+	for( INT FlipIdx = 0; FlipIdx < 2; FlipIdx++ )
+	{
+		INT Flip = FlipOrder[FlipIdx];
+		INT Groups[2][8];
+		INT Count[2] = { 0, 0 };
+		for( INT Idx = 0; Idx < 16; Idx++ )
+		{
+			INT X = Idx / 4, Y = Idx % 4;
+			INT Second = Flip == 0 ? (X >= 2) : (Y >= 2);
+			Groups[Second][Count[Second]++] = Idx;
+		}
+		INT Avg[2][3];
+		for( INT G = 0; G < 2; G++ )
+		{
+			for( INT C = 0; C < 3; C++ ) Avg[G][C] = 0;
+			for( INT i = 0; i < 8; i++ )
+				for( INT C = 0; C < 3; C++ ) Avg[G][C] += Px[Groups[G][i]][C];
+			for( INT C = 0; C < 3; C++ ) Avg[G][C] /= 8;
+		}
+		for( INT Diff = 0; Diff < 2; Diff++ )
+		{
+			INT Q1[3], Q2[3], Bases[2][3];
+			if( Diff == 0 )
+			{
+				for( INT C = 0; C < 3; C++ )
+				{
+					Q1[C] = R36HETC2Quantize(Avg[0][C], 4);
+					Q2[C] = R36HETC2Quantize(Avg[1][C], 4);
+					Bases[0][C] = R36HETC2Expand4(Q1[C]);
+					Bases[1][C] = R36HETC2Expand4(Q2[C]);
+				}
+			}
+			else
+			{
+				UBOOL Ok = 1;
+				for( INT C = 0; C < 3; C++ )
+				{
+					Q1[C] = R36HETC2Quantize(Avg[0][C], 5);
+					INT DeltaQ = R36HETC2Clamp(R36HETC2Quantize(Avg[1][C], 5) - Q1[C], -4, 3);
+					Q2[C] = Q1[C] + DeltaQ;
+					if( Q2[C] < 0 || Q2[C] > 31 ) Ok = 0;
+					Bases[0][C] = R36HETC2Expand5(Q1[C]);
+					Bases[1][C] = R36HETC2Expand5(Q2[C]);
+				}
+				if( !Ok ) continue; // would trigger ETC2 T/H/planar modes; individual mode is used instead
+			}
+			INT Total = 0, CWs[2] = { 0, 0 }, Sel[16] = { 0 };
+			for( INT G = 0; G < 2; G++ )
+			{
+				INT BestCW = 0, BestErr = 0x7fffffff, BestGSel[8] = { 0 };
+				for( INT CW = 0; CW < 8; CW++ )
+				{
+					INT D[4] = { Delta[CW][0], Delta[CW][1], -Delta[CW][0], -Delta[CW][1] };
+					INT Err = 0, GSel[8] = { 0 };
+					for( INT i = 0; i < 8; i++ )
+					{
+						INT Idx = Groups[G][i], BS = 0, BE = 0x7fffffff;
+						for( INT S = 0; S < 4; S++ )
+						{
+							INT E = 0;
+							for( INT C = 0; C < 3; C++ )
+							{
+								INT Dec = R36HETC2Clamp(Bases[G][C] + D[S], 0, 255);
+								INT Diffv = Dec - Px[Idx][C];
+								E += Diffv * Diffv;
+							}
+							if( E < BE ) { BE = E; BS = S; }
+						}
+						Err += BE; GSel[i] = BS;
+						if( Err >= BestErr ) break; // cannot win; same choice as a full search
+					}
+					if( Err < BestErr ) { BestErr = Err; BestCW = CW; appMemcpy(BestGSel, GSel, sizeof(GSel)); }
+				}
+				Total += BestErr; CWs[G] = BestCW;
+				for( INT i = 0; i < 8; i++ ) Sel[Groups[G][i]] = BestGSel[i];
+			}
+			if( Total < BestError )
+			{
+				BestError = Total; BestFlip = Flip; BestDiff = Diff; BestCW1 = CWs[0]; BestCW2 = CWs[1];
+				appMemcpy(BestQ1, Q1, sizeof(Q1)); appMemcpy(BestQ2, Q2, sizeof(Q2)); appMemcpy(BestSel, Sel, sizeof(Sel));
+			}
+		}
+		if( FlipIdx == 0 && BestError <= 16 * 3 * 200 ) break; // good enough fit; skip other partition
+	}
+	appMemzero(Out, 8);
+	if( BestDiff == 0 )
+	{
+		Out[0] = (BYTE)((BestQ2[0] & 15) | ((BestQ1[0] & 15) << 4));
+		Out[1] = (BYTE)((BestQ2[1] & 15) | ((BestQ1[1] & 15) << 4));
+		Out[2] = (BYTE)((BestQ2[2] & 15) | ((BestQ1[2] & 15) << 4));
+	}
+	else
+	{
+		for( INT C = 0; C < 3; C++ )
+			Out[C] = (BYTE)(((BestQ2[C] - BestQ1[C]) & 7) | ((BestQ1[C] & 31) << 3));
+	}
+	Out[3] = (BYTE)((BestFlip & 1) | ((BestDiff & 1) << 1) | ((BestCW2 & 7) << 2) | ((BestCW1 & 7) << 5));
+	unsigned int Word = 0;
+	for( INT Idx = 0; Idx < 16; Idx++ )
+	{
+		Word |= (unsigned int)((BestSel[Idx] >> 1) & 1) << (Idx ^ 8);
+		Word |= (unsigned int)(BestSel[Idx] & 1) << ((16 + Idx) ^ 8);
+	}
+	appMemcpy(Out + 4, &Word, 4);
+}
+
+// 0 = legacy RGBA8, 1 = RGB565/RGBA4, 2 = ETC2 for opaque DXT1 (default).
+// Override with the R36H_TEXTURE_MODE environment variable (see launcher).
+static INT R36HTextureMode()
+{
+	static INT Mode = -1;
+	if( Mode < 0 )
+	{
+		Mode = 2;
+		const char* Env = getenv("R36H_TEXTURE_MODE");
+		if( Env )
+		{
+			if( !strcmp(Env, "rgba8") ) Mode = 0;
+			else if( !strcmp(Env, "lowbpp") ) Mode = 1;
+			else if( !strcmp(Env, "etc2") ) Mode = 2;
+		}
+		debugf(TEXT("OpenGLDrv: R36H texture mode %i (0=RGBA8 1=RGB565/RGBA4 2=ETC2)"), Mode);
+	}
+	return Mode;
+}
+
+// DXT1 uses 1-bit alpha exactly when an encoder had to store a transparent
+// pixel in a block, which is signalled by color0 <= color1 (unsigned RGB565).
+// Those textures must not lose alpha to RGB565/ETC2-RGB, so they use RGBA4.
+static UBOOL R36HDXT1HasAlpha(FTexture* Tex, INT Mip, INT Width, INT Height)
+{
+	if( !Tex || Width < 4 || Height < 4 )
+		return 1; // conservative: keep alpha for tiny/unknown textures
+	INT Pitch = ((Width + 3) / 4) * 8;
+	INT Size = Pitch * ((Height + 3) / 4);
+	TArray<BYTE> Blocks(Size);
+	appMemzero(Blocks.GetTypedData(), Size);
+	Tex->GetTextureData(Mip, Blocks.GetTypedData(), Pitch, TEXF_DXT1);
+	for( INT Offset = 0; Offset + 4 <= Size; Offset += 8 )
+	{
+		unsigned short C0, C1;
+		appMemcpy(&C0, &Blocks(Offset), 2);
+		appMemcpy(&C1, &Blocks(Offset + 2), 2);
+		if( C0 <= C1 )
+			return 1;
+	}
+	return 0;
+}
+
 void FOpenGLTexture::Upload(GLenum Face,INT Level,FTexture* Source,INT SourceMip,ETextureFormat Format,INT MipWidth,INT MipHeight)
 {
 	if( !Source )
@@ -83,7 +293,7 @@ void FOpenGLTexture::Upload(GLenum Face,INT Level,FTexture* Source,INT SourceMip
 		TArray<BYTE> Blocks(Size);
 		appMemzero(Blocks.GetTypedData(),Size);
 		Source->GetTextureData(SourceMip,Blocks.GetTypedData(),Pitch,Format);
-		if( InternalFormat != GL_RGBA8 )
+		if( InternalFormat != GL_RGBA8 && InternalFormat != GL_RGB565 && InternalFormat != GL_RGBA4 && InternalFormat != GL_COMPRESSED_RGB8_ETC2 )
 		{
 			glCompressedTexSubImage2D(Face,Level,0,0,MipWidth,MipHeight,InternalFormat,Size,Blocks.GetTypedData());
 			return;
@@ -91,7 +301,51 @@ void FOpenGLTexture::Upload(GLenum Face,INT Level,FTexture* Source,INT SourceMip
 		// Static lightmaps have no UTexture to decompress them, so squish decodes every DXT texture. It writes RGBA, as GL wants it.
 		TArray<BYTE> Data(MipWidth * MipHeight * 4);
 		squish::DecompressImage(Data.GetTypedData(),MipWidth,MipHeight,Blocks.GetTypedData(),Format == TEXF_DXT1 ? squish::kDxt1 : Format == TEXF_DXT3 ? squish::kDxt3 : squish::kDxt5);
-		glTexSubImage2D(Face,Level,0,0,MipWidth,MipHeight,GL_RGBA,GL_UNSIGNED_BYTE,Data.GetTypedData());
+		if( InternalFormat == GL_RGBA8 )
+		{
+			glTexSubImage2D(Face,Level,0,0,MipWidth,MipHeight,GL_RGBA,GL_UNSIGNED_BYTE,Data.GetTypedData());
+		}
+		else if( InternalFormat == GL_COMPRESSED_RGB8_ETC2 )
+		{
+			// Transcode the decoded RGBA block by block (edge pixels replicated).
+			INT BlocksX = (MipWidth + 3) / 4, BlocksY = (MipHeight + 3) / 4;
+			TArray<BYTE> Packed(BlocksX * BlocksY * 8);
+			BYTE BlockPixels[4 * 16];
+			for( INT BY = 0; BY < BlocksY; BY++ )
+				for( INT BX = 0; BX < BlocksX; BX++ )
+				{
+					for( INT Y = 0; Y < 4; Y++ )
+						for( INT X = 0; X < 4; X++ )
+						{
+							INT SX = Min<INT>(BX * 4 + X, MipWidth - 1), SY = Min<INT>(BY * 4 + Y, MipHeight - 1);
+							appMemcpy(BlockPixels + (Y * 4 + X) * 4, &Data((SY * MipWidth + SX) * 4), 4);
+						}
+					R36HEncodeETC2Block(BlockPixels, 16, Packed.GetTypedData() + (BY * BlocksX + BX) * 8);
+				}
+			glCompressedTexSubImage2D(Face,Level,0,0,MipWidth,MipHeight,InternalFormat,Packed.Num(),Packed.GetTypedData());
+		}
+		else if( InternalFormat == GL_RGB565 )
+		{
+			TArray<BYTE> Packed(MipWidth * MipHeight * 2);
+			for( INT i = 0; i < MipWidth * MipHeight; i++ )
+			{
+				const BYTE* P = &Data(i * 4);
+				unsigned short V = (unsigned short)(((P[0] >> 3) << 11) | ((P[1] >> 2) << 5) | (P[2] >> 3));
+				appMemcpy(&Packed(i * 2), &V, 2);
+			}
+			glTexSubImage2D(Face,Level,0,0,MipWidth,MipHeight,GL_RGB,GL_UNSIGNED_SHORT_5_6_5,Packed.GetTypedData());
+		}
+		else // GL_RGBA4: DXT1 cutout and DXT3/DXT5 alpha textures.
+		{
+			TArray<BYTE> Packed(MipWidth * MipHeight * 2);
+			for( INT i = 0; i < MipWidth * MipHeight; i++ )
+			{
+				const BYTE* P = &Data(i * 4);
+				unsigned short V = (unsigned short)(((P[0] >> 4) << 12) | ((P[1] >> 4) << 8) | ((P[2] >> 4) << 4) | (P[3] >> 4));
+				appMemcpy(&Packed(i * 2), &V, 2);
+			}
+			glTexSubImage2D(Face,Level,0,0,MipWidth,MipHeight,GL_RGBA,GL_UNSIGNED_SHORT_4_4_4_4,Packed.GetTypedData());
+		}
 		return;
 	}
 
@@ -122,7 +376,6 @@ void FOpenGLTexture::Upload(GLenum Face,INT Level,FTexture* Source,INT SourceMip
 	SwapRedBlue(Data.GetTypedData(),MipWidth * MipHeight);
 	glTexSubImage2D(Face,Level,0,0,MipWidth,MipHeight,GL_RGBA,GL_UNSIGNED_BYTE,Data.GetTypedData());
 }
-
 void FOpenGLTexture::Cache(FBaseTexture* Source)
 {
 	guard(FOpenGLTexture::Cache);
@@ -196,10 +449,33 @@ void FOpenGLTexture::Cache(FBaseTexture* Source)
 	// ANGLE needs whole blocks on the top level, other sizes are decompressed.
 	UBOOL Compressed = ((Format == TEXF_DXT1 && RenDev->SupportsDXT1) || ((Format == TEXF_DXT3 || Format == TEXF_DXT5) && RenDev->SupportsDXT35))
 		&& TopWidth % 4 == 0 && TopHeight % 4 == 0;
-	GLenum NewFormat = !Compressed ? GL_RGBA8
-		: Format == TEXF_DXT1 ? GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
-		: Format == TEXF_DXT3 ? GL_COMPRESSED_RGBA_S3TC_DXT3_EXT
-		: GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+	GLenum NewFormat;
+	if( Compressed )
+	{
+		NewFormat = Format == TEXF_DXT1 ? GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
+			: Format == TEXF_DXT3 ? GL_COMPRESSED_RGBA_S3TC_DXT3_EXT
+			: GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+	}
+	else if( IsDXTC(Format) && R36HTextureMode() != 0 )
+	{
+		// R36H (Mali-G31, no DXT): RGBA8 costs 4 bytes/pixel of GPU RAM and
+		// OOM-kills Onslaught maps. ETC2 is 0.5 bytes/pixel for opaque DXT1;
+		// alpha textures keep alpha in RGBA4 (2 bytes/pixel).
+		UBOOL HasAlpha = Format != TEXF_DXT1 || R36HDXT1HasAlpha(Cubemap ? Cubemap->GetFace(0) : Plain, FirstMip, TopWidth, TopHeight);
+		if( HasAlpha )
+			NewFormat = GL_RGBA4;
+		else if( R36HTextureMode() == 2 && TopWidth >= 4 && TopHeight >= 4 )
+			NewFormat = GL_COMPRESSED_RGB8_ETC2;
+		else
+			NewFormat = GL_RGB565;
+		// Some drivers reject ETC2 sub-images that are not whole 4x4 blocks;
+		// drop trailing 2x2/1x1 mips (the sampler minifies the last kept mip).
+		if( NewFormat == GL_COMPRESSED_RGB8_ETC2 )
+			while( Levels > 1 && ((TopWidth >> (Levels - 1)) < 4 || (TopHeight >> (Levels - 1)) < 4) )
+				Levels--;
+	}
+	else
+		NewFormat = GL_RGBA8;
 	GLenum NewTarget = Cubemap ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
 
 	if( !Texture || Target != NewTarget || InternalFormat != NewFormat || Width != TopWidth || Height != TopHeight || NumMips != Levels )
